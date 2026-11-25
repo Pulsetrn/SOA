@@ -16,6 +16,9 @@ x-aggregation-image: &aggregation-image
 
 x-aggregation-env: &aggregation-env
   POSTGRES_DSN: postgresql://analytics:cinema-local@postgres:5432/analytics
+  S3_ENDPOINT_URL: http://object-storage:8333
+  AWS_ACCESS_KEY_ID: cinema-local
+  AWS_SECRET_ACCESS_KEY: cinema-local-storage
 
 services:
   kafka:
@@ -112,6 +115,17 @@ services:
       kafka-init:
         condition: service_completed_successfully
 
+  demo-data:
+    <<: *movie-image
+    profiles: ["demo"]
+    command: ["python", "-m", "movie_service.demo"]
+    environment: *kafka-client
+    depends_on:
+      aggregation:
+        condition: service_healthy
+      object-storage:
+        condition: service_healthy
+
   pipeline-test:
     <<: *movie-image
     profiles: ["test"]
@@ -138,7 +152,7 @@ services:
 
   postgres-init:
     image: postgres:17.6-alpine
-    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/migrations/001_aggregates.sql"]
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/migrations/001_aggregates.sql", "-f", "/migrations/002_exports.sql"]
     environment:
       PGHOST: postgres
       PGUSER: analytics
@@ -155,6 +169,7 @@ services:
     environment:
       <<: *aggregation-env
       AGGREGATION_INTERVAL_SECONDS: ${AGGREGATION_INTERVAL_SECONDS:-900}
+      EXPORT_INTERVAL_SECONDS: ${EXPORT_INTERVAL_SECONDS:-3600}
     ports:
       - "127.0.0.1:8006:8000"
     depends_on:
@@ -175,6 +190,8 @@ services:
     environment: *aggregation-env
     depends_on:
       aggregation:
+        condition: service_healthy
+      object-storage:
         condition: service_healthy
 
   grafana:
@@ -201,8 +218,24 @@ services:
       timeout: 3s
       retries: 24
 
+  object-storage:
+    image: chrislusf/seaweedfs:4.18
+    command: ["mini", "-dir=/data"]
+    environment:
+      AWS_ACCESS_KEY_ID: cinema-local
+      AWS_SECRET_ACCESS_KEY: cinema-local-storage
+      S3_BUCKET: movie-analytics
+    volumes:
+      - s3-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -Eq 'HTTP/1[.][01] (200|403)'"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
 volumes:
   kafka-data:
   clickhouse-data:
   postgres-data:
   grafana-data:
+  s3-data:

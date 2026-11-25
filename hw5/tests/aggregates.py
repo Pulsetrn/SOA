@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import psycopg
 
+from aggregation.export import BUCKET, s3_client
 from aggregation.service import POSTGRES_DSN, calculate, clickhouse
 
 API = "http://aggregation:8000"
@@ -50,6 +51,22 @@ def run(day):
     with urlopen(Request(f"{API}/aggregates/{day}", method="POST"), timeout=90) as response:
         assert response.status == 200
         return json.load(response)
+
+
+def assert_export(day, report, expected):
+    with urlopen(Request(f"{API}/exports/{day}", method="POST"), timeout=30) as response:
+        archived = json.load(response)
+    key = f"daily/{day}/aggregates.json"
+    assert archived["uri"] == f"s3://{BUCKET}/{key}"
+    client = s3_client()
+    listed = client.list_objects_v2(Bucket=BUCKET, Prefix=f"daily/{day}/")
+    assert [item["Key"] for item in listed["Contents"]] == [key]
+    with client.get_object(Bucket=BUCKET, Key=key)["Body"] as content:
+        document = json.load(content)
+    assert document["date"] == str(day)
+    assert document["calculated_at"] == report["calculated_at"]
+    values = {(row["name"], row["dimension"]): row["value"] for row in document["metrics"]}
+    assert len(document["metrics"]) == len(expected) and values == expected, document
 
 
 def assert_stored(day, report, expected):
@@ -114,6 +131,7 @@ def main():
     report = run(day)
     assert report["events_processed"] == 4, report
     assert_stored(day, report, expected)
+    assert_export(day, report, expected)
 
     _, immature = calculate(day, day1)
     assert all(
@@ -128,6 +146,7 @@ def main():
     expected[("view_conversion", "")] = 1.5
     expected[("avg_completed_seconds", "")] = 200
     assert_stored(day, repeated, expected)
+    assert_export(day, repeated, expected)
 
     for check_day, dau, avg in [(day2, 1, 180), (day2 + timedelta(days=1), 0, None)]:
         assert_stored(check_day, run(check_day), {
@@ -137,7 +156,7 @@ def main():
             ("retention_cohort_size", ""): 0,
             **{(f"retention_d{offset}", ""): None for offset in range(8)},
         })
-    print(f"Passed aggregation and replay for {day}, including NULL, 150%, D1 and D7")
+    print(f"Passed aggregation and S3 overwrite for {day}, including NULL, 150%, D1 and D7")
 
 
 if __name__ == "__main__":
