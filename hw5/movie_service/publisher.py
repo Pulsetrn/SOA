@@ -23,7 +23,7 @@ class EventPublisher:
             "enable.idempotence": True,
             "retry.backoff.ms": 100,
             "retry.backoff.max.ms": 1000,
-            "delivery.timeout.ms": 8000,
+            "delivery.timeout.ms": 20000,
         })
 
     def publish(self, event: MovieEvent):

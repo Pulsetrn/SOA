@@ -15,7 +15,7 @@ ORDER BY (toDate(timestamp), event_type, timestamp, event_id);
 CREATE TABLE IF NOT EXISTS movie_events_queue AS movie_events_raw
 ENGINE = Kafka
 SETTINGS
-    kafka_broker_list = 'kafka:29092',
+    kafka_broker_list = 'kafka:29092,kafka-2:29092,kafka-3:29092',
     kafka_topic_list = 'movie-events',
     kafka_group_name = 'movie-events-clickhouse',
     kafka_format = 'AvroConfluent',
