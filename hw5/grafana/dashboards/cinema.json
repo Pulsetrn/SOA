@@ -1,0 +1,255 @@
+{
+  "uid": "online-cinema",
+  "title": "Онлайн-кинотеатр · аналитика",
+  "schemaVersion": 41,
+  "version": 2,
+  "editable": false,
+  "tags": [
+    "cinema"
+  ],
+  "timezone": "utc",
+  "time": {
+    "from": "now-14d/d",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Возврат к просмотрам по когортам",
+      "type": "table",
+      "description": "Строка — день первого старта (UTC). Пустая ячейка — день ещё не завершился.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "cinema-clickhouse"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "cinema-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT toString(metric_date) AS `Когорта`,\n  maxIf(metric_value, metric_name = 'retention_d0') AS `Day 0`,\n  maxIf(metric_value, metric_name = 'retention_d1') AS `Day 1`,\n  maxIf(metric_value, metric_name = 'retention_d2') AS `Day 2`,\n  maxIf(metric_value, metric_name = 'retention_d3') AS `Day 3`,\n  maxIf(metric_value, metric_name = 'retention_d4') AS `Day 4`,\n  maxIf(metric_value, metric_name = 'retention_d5') AS `Day 5`,\n  maxIf(metric_value, metric_name = 'retention_d6') AS `Day 6`,\n  maxIf(metric_value, metric_name = 'retention_d7') AS `Day 7`\nFROM daily_metrics\nWHERE metric_date BETWEEN toDate32($__fromTime) AND toDate32($__toTime) AND startsWith(metric_name, 'retention_')\nGROUP BY metric_date\nHAVING maxIf(metric_value, metric_name = 'retention_cohort_size') > 0\nORDER BY metric_date DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "minWidth": 75
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Day [0-7]$/"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 0
+              },
+              {
+                "id": "noValue",
+                "value": "—"
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-background",
+                  "mode": "basic"
+                }
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "transparent",
+                      "value": null
+                    },
+                    {
+                      "color": "semi-dark-orange",
+                      "value": 0.0001
+                    },
+                    {
+                      "color": "semi-dark-blue",
+                      "value": 0.25
+                    },
+                    {
+                      "color": "semi-dark-green",
+                      "value": 0.6
+                    }
+                  ]
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Когорта"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 112
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Активные пользователи за день (DAU)",
+      "type": "timeseries",
+      "description": "Уникальные пользователи с любым отслеживаемым действием.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "cinema-clickhouse"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 10,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "cinema-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT toDateTime(metric_date, 'UTC') AS time, metric_value AS value FROM daily_metrics\nWHERE metric_name = 'dau' AND metric_date BETWEEN toDate32($__fromTime) AND toDate32($__toTime)\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "Конверсия просмотра",
+      "type": "timeseries",
+      "description": "Завершения / старты в течение одного дня. Возможны значения выше 100%.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "cinema-clickhouse"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 10,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "cinema-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 0,
+          "rawSql": "SELECT toDateTime(metric_date, 'UTC') AS time, metric_value AS value FROM daily_metrics\nWHERE metric_name = 'view_conversion' AND metric_date BETWEEN toDate32($__fromTime) AND toDate32($__toTime)\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        }
+      }
+    },
+    {
+      "id": 4,
+      "title": "Топ фильмов по стартам",
+      "type": "barchart",
+      "description": "Количество стартов по каждому фильму за выбранный период.",
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "cinema-clickhouse"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 24,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-clickhouse-datasource",
+            "uid": "cinema-clickhouse"
+          },
+          "editorType": "sql",
+          "format": 1,
+          "rawSql": "SELECT dimension AS `Фильм`, sum(metric_value) AS `Старты` FROM daily_metrics\nWHERE metric_name = 'movie_starts' AND metric_date BETWEEN toDate32($__fromTime) AND toDate32($__toTime)\nGROUP BY dimension ORDER BY `Старты` DESC, `Фильм` LIMIT 10"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "options": {
+        "orientation": "horizontal",
+        "legend": {
+          "showLegend": false
+        },
+        "showValue": "always"
+      }
+    }
+  ]
+}

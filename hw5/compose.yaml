@@ -71,6 +71,7 @@ services:
       CLICKHOUSE_PASSWORD: cinema-local
     volumes:
       - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/grafana-user.xml:/etc/clickhouse-server/users.d/grafana.xml:ro
     healthcheck:
       test: ["CMD", "clickhouse-client", "--user", "analytics", "--password", "cinema-local", "--query", "SELECT 1"]
       interval: 5s
@@ -176,7 +177,32 @@ services:
       aggregation:
         condition: service_healthy
 
+  grafana:
+    image: hw5-grafana:local
+    build: ./grafana
+    environment:
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_SECURITY_ADMIN_PASSWORD: cinema-grafana-admin
+    ports:
+      - "127.0.0.1:3005:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      clickhouse-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+
 volumes:
   kafka-data:
   clickhouse-data:
   postgres-data:
+  grafana-data:
