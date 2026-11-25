@@ -8,6 +8,15 @@ x-kafka-client: &kafka-client
   KAFKA_BOOTSTRAP_SERVERS: kafka:29092
   SCHEMA_REGISTRY_URL: http://schema-registry:8081
 
+x-aggregation-image: &aggregation-image
+  image: hw5-aggregation:local
+  build:
+    context: .
+    dockerfile: aggregation/Dockerfile
+
+x-aggregation-env: &aggregation-env
+  POSTGRES_DSN: postgresql://analytics:cinema-local@postgres:5432/analytics
+
 services:
   kafka:
     image: apache/kafka:3.9.1
@@ -70,7 +79,7 @@ services:
 
   clickhouse-init:
     image: clickhouse/clickhouse-server:25.8
-    entrypoint: ["clickhouse-client", "--host", "clickhouse", "--user", "analytics", "--password", "cinema-local", "--queries-file", "/migrations/001_ingestion.sql"]
+    entrypoint: ["clickhouse-client", "--host", "clickhouse", "--user", "analytics", "--password", "cinema-local", "--queries-file", "/migrations/001_ingestion.sql", "/migrations/002_aggregates.sql"]
     volumes:
       - ./clickhouse:/migrations:ro
     depends_on:
@@ -112,6 +121,62 @@ services:
       clickhouse-init:
         condition: service_completed_successfully
 
+  postgres:
+    image: postgres:17.6-alpine
+    environment:
+      POSTGRES_USER: analytics
+      POSTGRES_PASSWORD: cinema-local
+      POSTGRES_DB: analytics
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "postgres", "-U", "analytics", "-d", "analytics"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  postgres-init:
+    image: postgres:17.6-alpine
+    entrypoint: ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/migrations/001_aggregates.sql"]
+    environment:
+      PGHOST: postgres
+      PGUSER: analytics
+      PGPASSWORD: cinema-local
+      PGDATABASE: analytics
+    volumes:
+      - ./postgres:/migrations:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  aggregation:
+    <<: *aggregation-image
+    environment:
+      <<: *aggregation-env
+      AGGREGATION_INTERVAL_SECONDS: ${AGGREGATION_INTERVAL_SECONDS:-900}
+    ports:
+      - "127.0.0.1:8006:8000"
+    depends_on:
+      clickhouse-init:
+        condition: service_completed_successfully
+      postgres-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  aggregation-test:
+    <<: *aggregation-image
+    profiles: ["test"]
+    command: ["python", "-m", "tests.aggregates"]
+    environment: *aggregation-env
+    depends_on:
+      aggregation:
+        condition: service_healthy
+
 volumes:
   kafka-data:
   clickhouse-data:
+  postgres-data:

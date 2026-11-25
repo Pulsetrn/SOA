@@ -7,3 +7,8 @@
 !schemas/*.avsc
 !tests/
 !tests/*.py
+!aggregation/
+!aggregation/Dockerfile
+!aggregation/*.py
+!aggregation/*.sql
+!aggregation/requirements.txt
