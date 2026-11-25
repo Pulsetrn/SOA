@@ -1,0 +1,117 @@
+name: hw5-movie-analytics
+
+x-movie-image: &movie-image
+  image: hw5-movie-service:local
+  build: .
+
+x-kafka-client: &kafka-client
+  KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+  SCHEMA_REGISTRY_URL: http://schema-registry:8081
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.9.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: PLAINTEXT://kafka:29092
+      SCHEMA_REGISTRY_KAFKASTORE_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8081/subjects"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  kafka-init:
+    <<: *movie-image
+    command: ["python", "-m", "movie_service.bootstrap"]
+    environment: *kafka-client
+    depends_on:
+      schema-registry:
+        condition: service_healthy
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.8
+    environment:
+      CLICKHOUSE_USER: analytics
+      CLICKHOUSE_PASSWORD: cinema-local
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "analytics", "--password", "cinema-local", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  clickhouse-init:
+    image: clickhouse/clickhouse-server:25.8
+    entrypoint: ["clickhouse-client", "--host", "clickhouse", "--user", "analytics", "--password", "cinema-local", "--queries-file", "/migrations/001_ingestion.sql"]
+    volumes:
+      - ./clickhouse:/migrations:ro
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+
+  movie-service:
+    <<: *movie-image
+    environment: *kafka-client
+    ports:
+      - "127.0.0.1:8005:8000"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://localhost:8000/health', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  generator:
+    <<: *movie-image
+    profiles: ["demo"]
+    environment: *kafka-client
+    entrypoint: ["python", "-m", "movie_service.generator"]
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  pipeline-test:
+    <<: *movie-image
+    profiles: ["test"]
+    command: ["python", "tests/pipeline.py"]
+    depends_on:
+      movie-service:
+        condition: service_healthy
+      clickhouse-init:
+        condition: service_completed_successfully
+
+volumes:
+  kafka-data:
+  clickhouse-data:

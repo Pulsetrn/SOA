@@ -1,0 +1,9 @@
+**
+!Dockerfile
+!requirements.txt
+!movie_service/
+!movie_service/*.py
+!schemas/
+!schemas/*.avsc
+!tests/
+!tests/*.py
