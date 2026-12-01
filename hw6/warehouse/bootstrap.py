@@ -8,6 +8,8 @@ from confluent_kafka.schema_registry import Schema
 from .contract import (
     BOOTSTRAP_SERVERS,
     CASSANDRA_HOST,
+    DLQ_MESSAGE_BYTES,
+    DLQ_TOPIC,
     ROOT,
     SCHEMAS,
     TOPIC,
@@ -26,17 +28,30 @@ def main():
         for migration in sorted((ROOT / "migrations").glob("*.cql")):
             session.execute(migration.read_text(), timeout=30)
             logging.info("Applied migration %s", migration.name)
-        restored = Warehouse(session).backfill_archived_events()
+        warehouse = Warehouse(session)
+        restored = warehouse.backfill_archived_events()
         if restored:
             logging.info("Projected %s previously archived events", restored)
+        initialized = warehouse.backfill_watermarks()
+        if initialized:
+            logging.info("Initialized event watermarks for %s entities", initialized)
 
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP_SERVERS})
-    topic = NewTopic(TOPIC, num_partitions=1, replication_factor=1)
-    try:
-        admin.create_topics([topic], request_timeout=15)[TOPIC].result()
-    except KafkaException as error:
-        if error.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
-            raise
+    topics = [
+        NewTopic(TOPIC, num_partitions=1, replication_factor=1),
+        NewTopic(
+            DLQ_TOPIC,
+            num_partitions=1,
+            replication_factor=1,
+            config={"max.message.bytes": str(DLQ_MESSAGE_BYTES)},
+        ),
+    ]
+    for creation in admin.create_topics(topics, request_timeout=15).values():
+        try:
+            creation.result()
+        except KafkaException as error:
+            if error.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
+                raise
 
     metadata = admin.list_topics(timeout=10).topics.get(TOPIC)
     if metadata is None or metadata.error or len(metadata.partitions) != 1:

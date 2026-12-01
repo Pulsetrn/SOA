@@ -6,6 +6,9 @@ from pathlib import Path
 from confluent_kafka.schema_registry import SchemaRegistryClient
 
 TOPIC = "warehouse-events"
+DLQ_TOPIC = "warehouse-events-dlq"
+# JSON escaping and base64 can expand an input record beyond the main topic's limit.
+DLQ_MESSAGE_BYTES = 16 * 1024 * 1024
 GROUP_ID = "warehouse-state-consumer"
 BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 CASSANDRA_HOST = os.getenv("CASSANDRA_HOST", "cassandra-1")

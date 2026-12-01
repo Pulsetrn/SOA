@@ -2,17 +2,17 @@ import argparse
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
-from confluent_kafka import KafkaException, Producer
 from confluent_kafka.schema_registry import topic_record_subject_name_strategy
 from confluent_kafka.schema_registry.avro import AvroSerializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
 from .contract import (
-    BOOTSTRAP_SERVERS,
     SCHEMAS,
     TOPIC,
     schema_registry,
 )
+from .kafka import make_producer
+from .kafka import publish as publish_record
 
 COMMANDS = {
     "receive": ("PRODUCT_RECEIVED", ("product_id", "zone_id", "quantity")),
@@ -62,30 +62,12 @@ def publish(event):
         },
     )
     value = encode(event, SerializationContext(TOPIC, MessageField.VALUE))
-    producer = Producer(
-        {
-            "bootstrap.servers": BOOTSTRAP_SERVERS,
-            "enable.idempotence": True,
-            "delivery.timeout.ms": 10000,
-        }
-    )
-    position = None
-
-    def on_delivery(error, message):
-        nonlocal position
-        if error:
-            raise KafkaException(error)
-        position = (message.partition(), message.offset())
-
-    producer.produce(
+    return publish_record(
+        make_producer(),
         TOPIC,
         key=event.get("product_id", event.get("order_id")),
         value=value,
-        on_delivery=on_delivery,
     )
-    if producer.flush(12) or position is None:
-        raise TimeoutError("Kafka did not acknowledge the event")
-    return position
 
 
 def main():

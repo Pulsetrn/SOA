@@ -1,18 +1,34 @@
 import json
 import logging
 from collections import namedtuple
+from datetime import timezone
 from uuid import UUID
 
 from cassandra import ConsistencyLevel
 from cassandra.query import BatchStatement, BatchType, SimpleStatement
 
 from .contract import event_from_json, event_json
-from .domain import InvalidEvent, Stock, plan_event
+from .domain import (
+    ORDER_EVENTS,
+    InvalidEvent,
+    Stock,
+    ordering_keys,
+    plan_event,
+    validate_event,
+)
 
 # CQL timestamps use microseconds. The single Kafka partition orders every state write.
 WRITE_TIMESTAMP_BASE = 1_700_000_000_000_000
 BACKFILL = "project_block_1_events"
+BACKFILL_WATERMARKS = "initialize_event_watermarks"
 Order = namedtuple("Order", ["status", "allocations"])
+
+
+def applied_plan_keys(plan):
+    keys = {("product", stock[0]) for stock in plan["stock"]}
+    if plan["order"] is not None:
+        keys.add(("order", plan["order"][0]))
+    return sorted(keys)
 
 
 class Warehouse:
@@ -36,6 +52,19 @@ class Warehouse:
         self.mark_applied = self.prepare("""
             UPDATE warehouse.event_applications SET applied = true WHERE event_id = ?
         """)
+        self.select_watermark = self.prepare("""
+            SELECT event_time FROM warehouse.event_watermarks WHERE entity_type = ? AND entity_id = ?
+        """)
+        self.write_watermark = self.prepare("""
+            INSERT INTO warehouse.event_watermarks (entity_type, entity_id, event_time)
+            VALUES (?, ?, ?) USING TIMESTAMP ?
+        """)
+        self.select_migration = self.prepare(
+            "SELECT name FROM warehouse.data_migrations WHERE name = ?"
+        )
+        self.complete_migration = self.prepare(
+            "INSERT INTO warehouse.data_migrations (name) VALUES (?)"
+        )
         self.write_pair = self.prepare("""
             INSERT INTO warehouse.inventory_by_product_zone
             (product_id, zone_id, available_quantity, reserved_quantity)
@@ -83,6 +112,29 @@ class Warehouse:
             return Order(row.status, json.loads(row.allocations))
         return None
 
+    def is_stale(self, key, timestamp):
+        row = self.session.execute(self.select_watermark, key).one()
+        return row is not None and timestamp <= row.event_time.replace(
+            tzinfo=timezone.utc
+        )
+
+    def draft_plan(self, event, offset, check_event_time):
+        validate_event(event)
+        order = (
+            self.order(event["order_id"])
+            if event["event_type"] in ORDER_EVENTS
+            else None
+        )
+        keys = ordering_keys(event, order) if check_event_time else []
+        stale = any(self.is_stale(key, event["timestamp"]) for key in keys)
+        if stale:
+            plan = {"stock": [], "order": None, "watermarks": [], "result": "Stale"}
+        else:
+            plan = plan_event(event, self.product, order)
+            plan.update(watermarks=keys, result="Processed")
+        plan.update(event=event_json(event), offset=offset)
+        return plan
+
     def write(self, event_id, plan):
         offset = plan["offset"]
         timestamp = WRITE_TIMESTAMP_BASE + offset
@@ -105,6 +157,8 @@ class Warehouse:
             )
 
         event = event_from_json(plan["event"])
+        for key in plan["watermarks"]:
+            batch.add(self.write_watermark, (*key, event["timestamp"], timestamp))
         batch.add(
             self.write_history,
             (
@@ -118,18 +172,17 @@ class Warehouse:
         )
         self.session.execute(batch)
 
-    def apply(self, event, partition, offset):
+    def apply(self, event, partition, offset, *, check_event_time=True):
         if partition != 0:
             raise RuntimeError("Warehouse writes require one Kafka partition")
         try:
             event_id = UUID(event["event_id"])
-        except (KeyError, ValueError, TypeError) as error:
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
             raise InvalidEvent("event_id must be a UUID") from error
 
         application = self.session.execute(self.select_application, (event_id,)).one()
         if application is None:
-            plan = plan_event(event, self.product, self.order)
-            plan.update(event=event_json(event), offset=offset)
+            plan = self.draft_plan(event, offset, check_event_time)
             claim = self.session.execute(
                 self.create_application, (event_id, json.dumps(plan))
             )
@@ -146,16 +199,20 @@ class Warehouse:
                 return "Duplicate"
             # A previous attempt may have partially written. Replay the exact values.
             plan = json.loads(application.plan)
+            if "watermarks" not in plan:
+                timestamp = event_from_json(plan["event"])["timestamp"]
+                plan["watermarks"] = [
+                    key
+                    for key in applied_plan_keys(plan)
+                    if not self.is_stale(key, timestamp)
+                ]
 
         self.write(event_id, plan)
         self.session.execute(self.mark_applied, (event_id,))
-        return "Processed"
+        return plan.get("result", "Processed")
 
     def backfill_archived_events(self):
-        check = self.prepare(
-            "SELECT name FROM warehouse.data_migrations WHERE name = ?"
-        )
-        if self.session.execute(check, (BACKFILL,)).one() is not None:
+        if self.session.execute(self.select_migration, (BACKFILL,)).one() is not None:
             return 0
 
         query = SimpleStatement(
@@ -167,7 +224,10 @@ class Warehouse:
         for row in rows:
             try:
                 self.apply(
-                    event_from_json(row.payload), row.kafka_partition, row.kafka_offset
+                    event_from_json(row.payload),
+                    row.kafka_partition,
+                    row.kafka_offset,
+                    check_event_time=False,
                 )
             except InvalidEvent as error:
                 logging.warning(
@@ -178,6 +238,38 @@ class Warehouse:
             else:
                 restored += 1
 
-        done = self.prepare("INSERT INTO warehouse.data_migrations (name) VALUES (?)")
-        self.session.execute(done, (BACKFILL,))
+        self.session.execute(self.complete_migration, (BACKFILL,))
         return restored
+
+    def backfill_watermarks(self):
+        if (
+            self.session.execute(self.select_migration, (BACKFILL_WATERMARKS,)).one()
+            is not None
+        ):
+            return 0
+
+        query = SimpleStatement(
+            "SELECT plan, applied FROM warehouse.event_applications",
+            consistency_level=ConsistencyLevel.QUORUM,
+        )
+        watermarks = {}
+        for row in self.session.execute(query):
+            if not row.applied:
+                continue
+            plan = json.loads(row.plan)
+            event_time = event_from_json(plan["event"])["timestamp"]
+            for key in applied_plan_keys(plan):
+                previous_time, previous_offset = watermarks.get(
+                    key, (event_time, plan["offset"])
+                )
+                watermarks[key] = (
+                    max(previous_time, event_time),
+                    max(previous_offset, plan["offset"]),
+                )
+
+        for key, (event_time, offset) in watermarks.items():
+            self.session.execute(
+                self.write_watermark, (*key, event_time, WRITE_TIMESTAMP_BASE + offset)
+            )
+        self.session.execute(self.complete_migration, (BACKFILL_WATERMARKS,))
+        return len(watermarks)

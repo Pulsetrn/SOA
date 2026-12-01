@@ -5,7 +5,12 @@ from threading import Event
 from cassandra.cluster import Cluster
 from confluent_kafka import Consumer, KafkaException
 from confluent_kafka.schema_registry.avro import AvroDeserializer
-from confluent_kafka.serialization import MessageField, SerializationContext
+from confluent_kafka.schema_registry.error import SchemaRegistryError
+from confluent_kafka.serialization import (
+    MessageField,
+    SerializationContext,
+    SerializationError,
+)
 
 from .contract import (
     BOOTSTRAP_SERVERS,
@@ -14,12 +19,43 @@ from .contract import (
     TOPIC,
     schema_registry,
 )
+from .dlq import DeadLetterQueue
+from .domain import InvalidEvent
 from .storage import Warehouse
+
+
+def handle_message(message, decode, warehouse, dlq):
+    context = SerializationContext(message.topic(), MessageField.VALUE)
+    try:
+        event = decode(message.value(), context)
+    except SchemaRegistryError as error:
+        if error.error_code != 40403:
+            raise
+        dlq.send(message, None, "UNKNOWN_SCHEMA", error)
+        return "DeadLetter", None
+    except (
+        SerializationError,
+        EOFError,
+        IndexError,
+        ValueError,
+        OverflowError,
+    ) as error:
+        dlq.send(message, None, "DESERIALIZATION_ERROR", error)
+        return "DeadLetter", None
+
+    try:
+        if not isinstance(event, dict):
+            raise InvalidEvent("An event must be an Avro record")
+        return warehouse.apply(event, message.partition(), message.offset()), event
+    except InvalidEvent as error:
+        dlq.send(message, event, "VALIDATION_ERROR", error)
+        return "DeadLetter", event
 
 
 def consume(session, stopping):
     warehouse = Warehouse(session)
     decode = AvroDeserializer(schema_registry())
+    dlq = DeadLetterQueue()
     consumer = Consumer(
         {
             "bootstrap.servers": BOOTSTRAP_SERVERS,
@@ -39,20 +75,16 @@ def consume(session, stopping):
             if message.error():
                 raise KafkaException(message.error())
 
-            event = decode(
-                message.value(),
-                SerializationContext(message.topic(), MessageField.VALUE),
-            )
-            result = warehouse.apply(event, message.partition(), message.offset())
-
+            result, event = handle_message(message, decode, warehouse, dlq)
             for partition in consumer.commit(message=message, asynchronous=False):
                 if partition.error:
                     raise KafkaException(partition.error)
+            fields = event if isinstance(event, dict) else {}
             logging.info(
                 "%s event_id=%s event_type=%s partition=%s offset=%s",
                 result,
-                event["event_id"],
-                event["event_type"],
+                fields.get("event_id"),
+                fields.get("event_type"),
                 message.partition(),
                 message.offset(),
             )
