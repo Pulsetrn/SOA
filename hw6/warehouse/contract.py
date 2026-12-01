@@ -1,4 +1,6 @@
+import json
 import os
+from datetime import datetime
 from pathlib import Path
 
 from confluent_kafka.schema_registry import SchemaRegistryClient
@@ -9,9 +11,29 @@ BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
 CASSANDRA_HOST = os.getenv("CASSANDRA_HOST", "cassandra-1")
 ROOT = Path(__file__).resolve().parents[1]
 
-PRODUCT_RECEIVED = "PRODUCT_RECEIVED"
-PRODUCT_RECEIVED_SUBJECT = f"{TOPIC}-warehouse.ProductReceived"
-PRODUCT_RECEIVED_SCHEMA = (ROOT / "schemas/product-received-v1.avsc").read_text()
+
+def load_schemas():
+    schemas = {}
+    for path in sorted((ROOT / "schemas").glob("*-v1.avsc")):
+        schema = path.read_text()
+        record = json.loads(schema)
+        event_type = path.stem.removesuffix("-v1").replace("-", "_").upper()
+        subject = f"{TOPIC}-{record['namespace']}.{record['name']}"
+        schemas[event_type] = (subject, schema)
+    return schemas
+
+
+SCHEMAS = load_schemas()
+
+
+def event_json(event):
+    return json.dumps({**event, "timestamp": event["timestamp"].isoformat()})
+
+
+def event_from_json(payload):
+    event = json.loads(payload)
+    event["timestamp"] = datetime.fromisoformat(event["timestamp"])
+    return event
 
 
 def schema_registry():

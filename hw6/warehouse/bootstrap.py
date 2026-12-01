@@ -8,12 +8,12 @@ from confluent_kafka.schema_registry import Schema
 from .contract import (
     BOOTSTRAP_SERVERS,
     CASSANDRA_HOST,
-    PRODUCT_RECEIVED_SCHEMA,
-    PRODUCT_RECEIVED_SUBJECT,
     ROOT,
+    SCHEMAS,
     TOPIC,
     schema_registry,
 )
+from .storage import Warehouse
 
 
 def main():
@@ -26,6 +26,9 @@ def main():
         for migration in sorted((ROOT / "migrations").glob("*.cql")):
             session.execute(migration.read_text(), timeout=30)
             logging.info("Applied migration %s", migration.name)
+        restored = Warehouse(session).backfill_archived_events()
+        if restored:
+            logging.info("Projected %s previously archived events", restored)
 
     admin = AdminClient({"bootstrap.servers": BOOTSTRAP_SERVERS})
     topic = NewTopic(TOPIC, num_partitions=1, replication_factor=1)
@@ -35,16 +38,17 @@ def main():
         if error.args[0].code() != KafkaError.TOPIC_ALREADY_EXISTS:
             raise
 
+    metadata = admin.list_topics(timeout=10).topics.get(TOPIC)
+    if metadata is None or metadata.error or len(metadata.partitions) != 1:
+        raise RuntimeError(f"{TOPIC} must have exactly one partition")
+
     registry = schema_registry()
-    registry.set_compatibility(PRODUCT_RECEIVED_SUBJECT, "BACKWARD")
-    schema = Schema(PRODUCT_RECEIVED_SCHEMA, "AVRO")
-    schema_id = registry.register_schema(PRODUCT_RECEIVED_SUBJECT, schema)
-    logging.info(
-        "Topic %s ready, subject=%s schema_id=%s",
-        TOPIC,
-        PRODUCT_RECEIVED_SUBJECT,
-        schema_id,
-    )
+    for subject, schema in SCHEMAS.values():
+        registry.set_compatibility(subject, "BACKWARD")
+        schema_id = registry.register_schema(subject, Schema(schema, "AVRO"))
+        logging.info(
+            "Topic %s ready, subject=%s schema_id=%s", TOPIC, subject, schema_id
+        )
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+{
+  "type": "record",
+  "name": "OrderCompleted",
+  "namespace": "warehouse",
+  "fields": [
+    {
+      "name": "event_id",
+      "type": "string"
+    },
+    {
+      "name": "event_type",
+      "type": "string"
+    },
+    {
+      "name": "timestamp",
+      "type": {
+        "type": "long",
+        "logicalType": "timestamp-millis"
+      }
+    },
+    {
+      "name": "order_id",
+      "type": "string"
+    }
+  ]
+}

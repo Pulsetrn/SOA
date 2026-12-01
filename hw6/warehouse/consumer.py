@@ -1,10 +1,7 @@
-import json
 import logging
 import signal
 from threading import Event
-from uuid import UUID
 
-from cassandra import ConsistencyLevel
 from cassandra.cluster import Cluster
 from confluent_kafka import Consumer, KafkaException
 from confluent_kafka.schema_registry.avro import AvroDeserializer
@@ -17,15 +14,11 @@ from .contract import (
     TOPIC,
     schema_registry,
 )
+from .storage import Warehouse
 
 
 def consume(session, stopping):
-    insert = session.prepare("""
-        INSERT INTO warehouse.received_events
-        (event_id, event_type, event_time, payload, kafka_partition, kafka_offset)
-        VALUES (?, ?, ?, ?, ?, ?)
-    """)
-    insert.consistency_level = ConsistencyLevel.QUORUM
+    warehouse = Warehouse(session)
     decode = AvroDeserializer(schema_registry())
     consumer = Consumer(
         {
@@ -50,27 +43,15 @@ def consume(session, stopping):
                 message.value(),
                 SerializationContext(message.topic(), MessageField.VALUE),
             )
-            event_id = UUID(event["event_id"])
-            timestamp = event["timestamp"]
-            payload = json.dumps({**event, "timestamp": timestamp.isoformat()})
-            session.execute(
-                insert,
-                (
-                    event_id,
-                    event["event_type"],
-                    timestamp,
-                    payload,
-                    message.partition(),
-                    message.offset(),
-                ),
-            )
+            result = warehouse.apply(event, message.partition(), message.offset())
 
             for partition in consumer.commit(message=message, asynchronous=False):
                 if partition.error:
                     raise KafkaException(partition.error)
             logging.info(
-                "Processed event_id=%s event_type=%s partition=%s offset=%s",
-                event_id,
+                "%s event_id=%s event_type=%s partition=%s offset=%s",
+                result,
+                event["event_id"],
                 event["event_type"],
                 message.partition(),
                 message.offset(),
