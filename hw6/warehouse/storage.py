@@ -32,8 +32,9 @@ def applied_plan_keys(plan):
 
 
 class Warehouse:
-    def __init__(self, session):
+    def __init__(self, session, on_write_error=None):
         self.session = session
+        self.on_write_error = on_write_error
         self.select_product = self.prepare("""
             SELECT zone_id, available_quantity, reserved_quantity, order_reserved_quantity
             FROM warehouse.inventory_by_product WHERE product_id = ?
@@ -95,6 +96,14 @@ class Warehouse:
         statement = self.session.prepare(cql)
         statement.consistency_level = ConsistencyLevel.QUORUM
         return statement
+
+    def execute_write(self, statement, params=None):
+        try:
+            return self.session.execute(statement, params)
+        except Exception:
+            if self.on_write_error is not None:
+                self.on_write_error()
+            raise
 
     def product(self, product_id):
         return {
@@ -170,7 +179,7 @@ class Warehouse:
                 offset,
             ),
         )
-        self.session.execute(batch)
+        self.execute_write(batch)
 
     def apply(self, event, partition, offset, *, check_event_time=True):
         if partition != 0:
@@ -183,7 +192,7 @@ class Warehouse:
         application = self.session.execute(self.select_application, (event_id,)).one()
         if application is None:
             plan = self.draft_plan(event, offset, check_event_time)
-            claim = self.session.execute(
+            claim = self.execute_write(
                 self.create_application, (event_id, json.dumps(plan))
             )
             if not claim.was_applied:
@@ -208,7 +217,7 @@ class Warehouse:
                 ]
 
         self.write(event_id, plan)
-        self.session.execute(self.mark_applied, (event_id,))
+        self.execute_write(self.mark_applied, (event_id,))
         return plan.get("result", "Processed")
 
     def backfill_archived_events(self):

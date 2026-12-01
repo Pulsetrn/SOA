@@ -42,7 +42,7 @@ sequenceDiagram
 
 В первых трёх таблицах partition key соответствует фильтру запроса. В таблицах по товару и по зоне clustering key отличает строки внутри партиции. В `inventory_by_product` итог хранится в статических колонках и виден во всех строках товара. Запросы обходятся без JOIN и `ALLOW FILTERING`.
 
-В учебном стенде одна партиция Kafka задаёт общий порядок записи, в том числе для заказов с несколькими SKU. Значения записываются с CQL timestamp, возрастающим вместе с Kafka offset. Повтор старой попытки с тем же offset не перезаписывает более новые остатки. Топик и складскую БД нужно сохранять или сбрасывать вместе. Cassandra пока работает на одной ноде с RF=1, чтения и записи выполняются с `QUORUM`.
+В учебном стенде одна партиция Kafka задаёт общий порядок записи, в том числе для заказов с несколькими SKU. Значения записываются с CQL timestamp, возрастающим вместе с Kafka offset. Повтор старой попытки с тем же offset не перезаписывает более новые остатки. Топик и складскую БД нужно сохранять или сбрасывать вместе.
 
 Прямой резерв и резерв по заказу учитываются отдельно внутри общего `reserved_quantity`. Команда `release` снимает прямой резерв, а завершение заказа списывает его собственный резерв. Заказ с указанной зоной резервируется в ней. Позиции без зоны распределяются по доступным зонам в порядке их идентификаторов. Для инвентаризации пересчёт задаёт доступный остаток и сохраняет резерв.
 
@@ -120,4 +120,48 @@ docker compose exec -T kafka /opt/kafka/bin/kafka-console-consumer.sh \
 
 В DLQ видны исходное событие, код `VALIDATION_ERROR`, причина, время ошибки и исходные Kafka topic, partition, offset. Поле `original_value_base64` сохраняет исходные байты, включая случаи, когда Avro декодировать не удалось. Валидная отгрузка после ошибки уменьшает остаток до `70`. Для повтора сценария используйте новый SKU.
 
-Offset проблемного сообщения подтверждается после подтверждения публикации в DLQ. Если consumer успел опубликовать ошибку и прервался перед commit, DLQ может получить повтор с тем же ключом `topic:partition:offset`. При временной недоступности Cassandra, Kafka или Schema Registry consumer оставляет offset неподтверждённым. Контейнер перезапускается и возобновляет обработку с сохранённой позиции.
+Offset проблемного сообщения подтверждается после подтверждения публикации в DLQ. Если consumer успел опубликовать ошибку и прервался перед commit, DLQ может получить повтор с тем же ключом `topic:partition:offset`. При временной недоступности Cassandra, Kafka или Schema Registry consumer оставляет offset неподтверждённым. Обработка переподключается с сохранённой позиции, HTTP-сервер метрик продолжает работать.
+
+## Кластер Cassandra
+
+Три ноды работают в дата-центре `warehouse`. Для keyspace `warehouse` используется `NetworkTopologyStrategy` с `RF=3`. При переходе с одной ноды `cassandra-init` дожидается статуса `UN` у всех трёх нод, меняет коэффициент репликации, восстанавливает реплики через `nodetool repair -full` и отмечает завершение. Consumer стартует после этого. На новом стенде keyspace сразу создаётся с RF=3.
+
+Чтение и запись используют `QUORUM`, то есть ожидают ответа двух из трёх реплик. Кворумы пересекаются хотя бы на одной реплике, поэтому чтение видит последнюю успешно подтверждённую запись в модели с одним писателем. `ONE` обычно отвечает быстрее и работает с одной доступной репликой, но может прочитать устаревшие данные. `ALL` ждёт все три и теряет доступность после остановки любой ноды.
+
+```sh
+docker exec cassandra-1 nodetool status
+docker compose run --rm wms receive SKU-NODE ZONE-A 200
+# Дождитесь Processed в логах consumer перед остановкой ноды.
+docker stop cassandra-2
+docker compose run --rm --no-deps wms ship SKU-NODE ZONE-A 50
+# После Processed ожидается 150. При остановленной ноде ONE и QUORUM отвечают, ALL — нет.
+for level in ONE QUORUM ALL; do
+  docker exec cassandra-1 cqlsh -e "CONSISTENCY $level; SELECT available_quantity FROM warehouse.inventory_by_product_zone WHERE product_id='SKU-NODE' AND zone_id='ZONE-A';"
+done
+docker start cassandra-2
+docker exec cassandra-1 nodetool status
+```
+
+Для запуска WMS при остановленной ноде используется `--no-deps`, чтобы Compose не запустил её вместе с командой. После возврата ноды дождитесь трёх `UN`. Для повторного прогона используйте новый SKU.
+
+## Мониторинг и алерт
+
+- `http://localhost:8016/health` возвращает `200`, когда consumer получил партицию Kafka, брокер доступен и Cassandra отвечает на чтение с `QUORUM`. Если проверка связи не проходит, endpoint возвращает `503`.
+- `http://localhost:8016/metrics` отдаёт `consumer_lag` по партициям, `events_processed_total` по `event_type`, гистограмму `event_processing_duration_seconds` и `cassandra_write_errors_total`. Счётчик событий считает только операции, изменившие состояние. Гистограмма включает попытки обработки, включая повторы и DLQ.
+- `http://localhost:3000/d/smart-warehouse/smart-warehouse` открывает дашборд Grafana с lag, скоростью обработки и ошибками записи. `http://localhost:9090/alerts` показывает состояние алерта Prometheus.
+
+Lag — разница между концом партиции и подтверждённым offset группы. Если у группы ещё нет offset, отсчёт начинается с первого доступного сообщения. Отдельный `lag-exporter` запрашивает эти позиции у Kafka и продолжает отдавать метрику при остановленном consumer. Дашборд и алерт используют именно этот источник lag.
+
+```sh
+curl -fsS http://localhost:8016/health
+curl -fsS http://localhost:8016/metrics
+docker compose stop consumer
+for i in 1 2 3 4 5 6 7; do
+  docker compose run --rm --no-deps wms receive "SKU-LAG-$i" ZONE-A 1
+done
+# На странице Prometheus /alerts WarehouseConsumerLagHigh переходит в Firing
+# после того, как lag выше 5 сохраняется 15 секунд.
+docker compose start consumer
+```
+
+После запуска consumer lag падает до нуля, а алерт гаснет. Prometheus собирает метрики каждые пять секунд.

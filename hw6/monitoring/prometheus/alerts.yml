@@ -1,0 +1,11 @@
+groups:
+  - name: warehouse
+    rules:
+      - alert: WarehouseConsumerLagHigh
+        expr: consumer_lag{job="warehouse-lag"} > 5
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Warehouse consumer lag is high in partition {{ $labels.partition }}"
+          description: "{{ $value }} events behind the Kafka log end offset."

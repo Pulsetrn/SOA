@@ -2,7 +2,9 @@ import logging
 import signal
 from threading import Event
 
-from cassandra.cluster import Cluster
+from cassandra import DriverException
+from cassandra.cluster import NoHostAvailable
+from cassandra.connection import ConnectionException
 from confluent_kafka import Consumer, KafkaException
 from confluent_kafka.schema_registry.avro import AvroDeserializer
 from confluent_kafka.schema_registry.error import SchemaRegistryError
@@ -11,16 +13,18 @@ from confluent_kafka.serialization import (
     SerializationContext,
     SerializationError,
 )
+from httpx import TransportError
 
 from .contract import (
     BOOTSTRAP_SERVERS,
-    CASSANDRA_HOST,
     GROUP_ID,
     TOPIC,
     schema_registry,
 )
+from .database import open_cluster
 from .dlq import DeadLetterQueue
 from .domain import InvalidEvent
+from .monitoring import ConsumerMetrics, Readiness, start_monitoring
 from .storage import Warehouse
 
 
@@ -52,8 +56,8 @@ def handle_message(message, decode, warehouse, dlq):
         return "DeadLetter", event
 
 
-def consume(session, stopping):
-    warehouse = Warehouse(session)
+def consume(session, stopping, metrics, readiness):
+    warehouse = Warehouse(session, on_write_error=metrics.write_errors.inc)
     decode = AvroDeserializer(schema_registry())
     dlq = DeadLetterQueue()
     consumer = Consumer(
@@ -65,8 +69,19 @@ def consume(session, stopping):
             "auto.offset.reset": "earliest",
         }
     )
+
+    def assigned(_consumer, partitions):
+        if partitions:
+            readiness.assigned.set()
+
+    def unassigned(_consumer, _partitions):
+        readiness.assigned.clear()
+
     try:
-        consumer.subscribe([TOPIC])
+        readiness.session = session
+        consumer.subscribe(
+            [TOPIC], on_assign=assigned, on_revoke=unassigned, on_lost=unassigned
+        )
         logging.info("Subscribed to topic=%s group=%s", TOPIC, GROUP_ID)
         while not stopping.is_set():
             message = consumer.poll(1)
@@ -75,10 +90,13 @@ def consume(session, stopping):
             if message.error():
                 raise KafkaException(message.error())
 
-            result, event = handle_message(message, decode, warehouse, dlq)
-            for partition in consumer.commit(message=message, asynchronous=False):
-                if partition.error:
-                    raise KafkaException(partition.error)
+            with metrics.duration.time():
+                result, event = handle_message(message, decode, warehouse, dlq)
+                if result == "Processed":
+                    metrics.events.labels(event["event_type"]).inc()
+                for partition in consumer.commit(message=message, asynchronous=False):
+                    if partition.error:
+                        raise KafkaException(partition.error)
             fields = event if isinstance(event, dict) else {}
             logging.info(
                 "%s event_id=%s event_type=%s partition=%s offset=%s",
@@ -89,6 +107,8 @@ def consume(session, stopping):
                 message.offset(),
             )
     finally:
+        readiness.assigned.clear()
+        readiness.session = None
         consumer.close()
 
 
@@ -103,8 +123,28 @@ def main():
 
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
-    with Cluster([CASSANDRA_HOST], protocol_version=4) as cluster:
-        consume(cluster.connect(), stopping)
+    metrics = ConsumerMetrics()
+    readiness = Readiness()
+    server = start_monitoring(metrics, readiness)
+    try:
+        while not stopping.is_set():
+            try:
+                with open_cluster() as cluster:
+                    consume(cluster.connect(), stopping, metrics, readiness)
+            except (
+                DriverException,
+                NoHostAvailable,
+                ConnectionException,
+                KafkaException,
+                SchemaRegistryError,
+                TransportError,
+                TimeoutError,
+            ):
+                logging.exception("Consumer will reconnect from the committed offset")
+                stopping.wait(2)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 if __name__ == "__main__":

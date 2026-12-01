@@ -1,13 +1,11 @@
 import logging
 
-from cassandra.cluster import Cluster
 from confluent_kafka import KafkaError, KafkaException
 from confluent_kafka.admin import AdminClient, NewTopic
 from confluent_kafka.schema_registry import Schema
 
 from .contract import (
     BOOTSTRAP_SERVERS,
-    CASSANDRA_HOST,
     DLQ_MESSAGE_BYTES,
     DLQ_TOPIC,
     ROOT,
@@ -15,6 +13,7 @@ from .contract import (
     TOPIC,
     schema_registry,
 )
+from .database import open_cluster
 from .storage import Warehouse
 
 
@@ -23,7 +22,7 @@ def main():
         level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
     )
 
-    with Cluster([CASSANDRA_HOST], protocol_version=4) as cluster:
+    with open_cluster() as cluster:
         session = cluster.connect()
         for migration in sorted((ROOT / "migrations").glob("*.cql")):
             session.execute(migration.read_text(), timeout=30)

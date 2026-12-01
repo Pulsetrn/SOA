@@ -4,6 +4,29 @@ x-warehouse-app: &warehouse-app
   image: hw6-warehouse:local
   build: .
 
+x-cassandra-node: &cassandra-node
+  image: cassandra:5.0.6
+  environment: &cassandra-environment
+    CASSANDRA_CLUSTER_NAME: Smart Warehouse
+    CASSANDRA_DC: warehouse
+    CASSANDRA_RACK: rack1
+    CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
+    CASSANDRA_SEEDS: cassandra-1
+    MAX_HEAP_SIZE: 256M
+    MAX_DIRECT_MEMORY_SIZE: 128M
+    JVM_EXTRA_OPTS: -XX:ActiveProcessorCount=2 -XX:-AlwaysPreTouch
+    MALLOC_ARENA_MAX: "2"
+  ulimits:
+    memlock:
+      soft: 0
+      hard: 0
+  healthcheck:
+    test: ["CMD", "cqlsh", "-e", "SELECT release_version FROM system.local"]
+    interval: 5s
+    timeout: 5s
+    start_period: 30s
+    retries: 36
+
 services:
   kafka:
     image: apache/kafka:3.9.1
@@ -48,22 +71,52 @@ services:
       retries: 20
 
   cassandra-1:
-    image: cassandra:5.0.6
-    environment:
-      CASSANDRA_CLUSTER_NAME: Smart Warehouse
-      CASSANDRA_DC: warehouse
-      CASSANDRA_ENDPOINT_SNITCH: GossipingPropertyFileSnitch
-      MAX_HEAP_SIZE: 384M
-      JVM_EXTRA_OPTS: -XX:ActiveProcessorCount=2 -XX:MaxDirectMemorySize=128M
-      MALLOC_ARENA_MAX: "2"
+    <<: *cassandra-node
+    container_name: cassandra-1
     volumes:
       - cassandra-data:/var/lib/cassandra
-    healthcheck:
-      test: ["CMD", "cqlsh", "-e", "SELECT release_version FROM system.local"]
-      interval: 5s
-      timeout: 5s
-      start_period: 30s
-      retries: 24
+
+  cassandra-2:
+    <<: *cassandra-node
+    container_name: cassandra-2
+    depends_on:
+      cassandra-1:
+        condition: service_healthy
+    environment:
+      <<: *cassandra-environment
+      CASSANDRA_RACK: rack2
+    volumes:
+      - cassandra-2-data:/var/lib/cassandra
+
+  cassandra-3:
+    <<: *cassandra-node
+    container_name: cassandra-3
+    depends_on:
+      cassandra-2:
+        condition: service_healthy
+    environment:
+      <<: *cassandra-environment
+      CASSANDRA_RACK: rack3
+    volumes:
+      - cassandra-3-data:/var/lib/cassandra
+
+  cassandra-init:
+    image: cassandra:5.0.6
+    network_mode: service:cassandra-1
+    entrypoint: ["python3", "/init/cluster.py"]
+    environment:
+      MAX_HEAP_SIZE: 128M
+      JVM_OPTS: -Xms32m -XX:ActiveProcessorCount=2
+    volumes:
+      - ./cassandra/cluster.py:/init/cluster.py:ro
+      - ./migrations/001_keyspace.cql:/init/001_keyspace.cql:ro
+    depends_on:
+      cassandra-1:
+        condition: service_healthy
+      cassandra-2:
+        condition: service_healthy
+      cassandra-3:
+        condition: service_healthy
 
   bootstrap:
     <<: *warehouse-app
@@ -71,15 +124,65 @@ services:
     depends_on:
       schema-registry:
         condition: service_healthy
-      cassandra-1:
-        condition: service_healthy
+      cassandra-init:
+        condition: service_completed_successfully
 
   consumer:
     <<: *warehouse-app
     restart: on-failure
+    ports:
+      - "127.0.0.1:8016:8080"
     depends_on:
       bootstrap:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=3).close()"]
+      interval: 5s
+      timeout: 4s
+      start_period: 15s
+      retries: 12
+
+  lag-exporter:
+    <<: *warehouse-app
+    command: ["python", "-m", "warehouse.monitoring"]
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  grafana:
+    image: grafana/grafana:11.6.2
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
 
   wms:
     <<: *warehouse-app
@@ -93,3 +196,7 @@ services:
 volumes:
   kafka-data:
   cassandra-data:
+  cassandra-2-data:
+  cassandra-3-data:
+  prometheus-data:
+  grafana-data:
