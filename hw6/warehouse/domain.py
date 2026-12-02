@@ -52,6 +52,8 @@ def validate_event(event):
                         identifier(item["zone_id"], "zone_id")
         else:
             identifier(event["product_id"], "product_id")
+            if kind == "PRODUCT_RECEIVED" and event.get("supplier_id") is not None:
+                identifier(event["supplier_id"], "supplier_id")
             if kind == "PRODUCT_MOVED":
                 source = identifier(event["from_zone_id"], "from_zone_id")
                 target = identifier(event["to_zone_id"], "to_zone_id")

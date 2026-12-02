@@ -57,12 +57,29 @@ def main():
         raise RuntimeError(f"{TOPIC} must have exactly one partition")
 
     registry = schema_registry()
-    for subject, schema in SCHEMAS.values():
-        registry.set_compatibility(subject, "BACKWARD")
-        schema_id = registry.register_schema(subject, Schema(schema, "AVRO"))
-        logging.info(
-            "Topic %s ready, subject=%s schema_id=%s", TOPIC, subject, schema_id
-        )
+    for versions in SCHEMAS.values():
+        for version, (subject, definition) in sorted(versions.items()):
+            schema = Schema(definition, "AVRO")
+            if version == 1:
+                registry.set_compatibility(subject, "BACKWARD")
+            elif not registry.test_compatibility(subject, schema, version=version - 1):
+                raise RuntimeError(
+                    f"Schema {subject} v{version} is not backward compatible"
+                )
+
+            schema_id = registry.register_schema(subject, schema)
+            registered = registry.lookup_schema(subject, schema)
+            if registered.version != version:
+                raise RuntimeError(
+                    f"Schema {subject} v{version} registered as v{registered.version}"
+                )
+            logging.info(
+                "Topic %s ready, subject=%s version=%s schema_id=%s",
+                TOPIC,
+                subject,
+                version,
+                schema_id,
+            )
 
 
 if __name__ == "__main__":

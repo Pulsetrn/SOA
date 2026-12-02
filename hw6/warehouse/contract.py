@@ -17,12 +17,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def load_schemas():
     schemas = {}
-    for path in sorted((ROOT / "schemas").glob("*-v1.avsc")):
+    for path in sorted((ROOT / "schemas").glob("*-v*.avsc")):
         schema = path.read_text()
         record = json.loads(schema)
-        event_type = path.stem.removesuffix("-v1").replace("-", "_").upper()
+        event_name, _, version = path.stem.rpartition("-v")
+        event_type = event_name.replace("-", "_").upper()
         subject = f"{TOPIC}-{record['namespace']}.{record['name']}"
-        schemas[event_type] = (subject, schema)
+        schemas.setdefault(event_type, {})[int(version)] = (subject, schema)
     return schemas
 
 

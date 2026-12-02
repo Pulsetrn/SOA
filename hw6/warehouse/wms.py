@@ -51,8 +51,8 @@ def parse_timestamp(value):
     return timestamp
 
 
-def publish(event):
-    _, schema = SCHEMAS[event["event_type"]]
+def publish(event, *, version=1):
+    _, schema = SCHEMAS[event["event_type"]][version]
     encode = AvroSerializer(
         schema_registry(),
         schema,
@@ -82,13 +82,29 @@ def main():
             command.add_argument(
                 "items", nargs="+", type=parse_item, metavar="PRODUCT:QTY[:ZONE]"
             )
+        if name == "receive":
+            command.add_argument(
+                "--schema-version",
+                type=int,
+                choices=sorted(SCHEMAS[event_type]),
+                default=1,
+            )
+            command.add_argument(
+                "--supplier-id", help="Supplier identifier (requires receipt schema V2)"
+            )
         command.add_argument("--event-id", type=UUID)
         command.add_argument("--timestamp", type=parse_timestamp)
 
     event = vars(parser.parse_args())
+    version = event.pop("schema_version", 1)
+    supplier = event.pop("supplier_id", None)
+    if supplier is not None and version < 2:
+        parser.error("--supplier-id requires --schema-version 2")
+    if event["event_type"] == "PRODUCT_RECEIVED" and version >= 2:
+        event["supplier_id"] = supplier
     event["event_id"] = str(event["event_id"] or uuid4())
     event["timestamp"] = event["timestamp"] or datetime.now(timezone.utc)
-    partition, offset = publish(event)
+    partition, offset = publish(event, version=version)
     print(
         f"Published event_id={event['event_id']} partition={partition} offset={offset}"
     )

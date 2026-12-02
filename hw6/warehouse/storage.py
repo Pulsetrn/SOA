@@ -88,8 +88,8 @@ class Warehouse:
         """)
         self.write_history = self.prepare("""
             INSERT INTO warehouse.received_events
-            (event_id, event_type, event_time, payload, kafka_partition, kafka_offset)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (event_id, event_type, event_time, payload, kafka_partition, kafka_offset, supplier_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         """)
 
     def prepare(self, cql):
@@ -166,6 +166,10 @@ class Warehouse:
             )
 
         event = event_from_json(plan["event"])
+        # Avro decoding retains the writer schema's fields. V1 omits supplier_id.
+        supplier_id = None
+        if event["event_type"] == "PRODUCT_RECEIVED" and "supplier_id" in event:
+            supplier_id = event["supplier_id"]
         for key in plan["watermarks"]:
             batch.add(self.write_watermark, (*key, event["timestamp"], timestamp))
         batch.add(
@@ -177,6 +181,7 @@ class Warehouse:
                 plan["event"],
                 0,
                 offset,
+                supplier_id,
             ),
         )
         self.execute_write(batch)
